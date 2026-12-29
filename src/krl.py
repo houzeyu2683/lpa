@@ -1,33 +1,86 @@
 import asyncio
 import uuid
+import aiosqlite
 from typing import Optional
 from pathlib import Path
 from collections.abc import AsyncIterator
 from deepagents import create_deep_agent
+from deepagents.backends.composite import CompositeBackend
 from deepagents.backends.local_shell import LocalShellBackend
+from deepagents.backends.protocol import GrepResult
 from dotenv import dotenv_values
-from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import (
+    AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+)
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 from deepagents.middleware.summarization import SummarizationMiddleware
 
 from cfg import Profile
 
 profile = Profile()
+model_context = profile.model_context
 chat_model = ChatOpenAI(
     model=profile.secret["MODEL_NAME"],
     base_url=profile.secret["MODEL_URL"],
-    api_key=profile.secret["API_KEY"],
+    api_key=profile.secret["MODEL_KEY"],
 )
-shell_backend = LocalShellBackend(
-    root_dir=profile.workspace,
-    virtual_mode=True,
-    inherit_env=True,
+
+
+class ProjectBackend(LocalShellBackend):
+    """在專案資料夾裡工作，但檔案工具碰不到金鑰和對話紀錄"""
+
+    def _resolve_path(self, key: str) -> Path:
+        """所有檔案工具都會先經過這裡，遇到受保護的檔案就拒絕"""
+
+        path = super()._resolve_path(key)
+        name = path.relative_to(self.cwd).as_posix().lower()
+        if (
+            name in [".env", ".workspace"] or
+            name.startswith(".workspace/chat.db")
+        ):
+            raise PermissionError(f"{key} 受保護，不能存取")
+
+        return path
+
+    def grep(self, *args, **kwargs) -> GrepResult:
+        """搜尋整個資料夾時，去掉受保護檔案裡的結果"""
+
+        result = super().grep(*args, **kwargs)
+        if not result.matches:
+            return result
+
+        allowed_matches = []
+        for match in result.matches:
+            try:
+                self._resolve_path(match["path"])
+            except PermissionError:
+                continue
+
+            allowed_matches.append(match)
+            continue
+
+        result.matches = allowed_matches
+        return result
+
+    pass
+
+
+# 壓縮時保存的舊對話、太長的工具結果，都放到 .workspace 裡。
+shell_backend = CompositeBackend(
+    default=ProjectBackend(
+        root_dir=profile.project,
+        virtual_mode=True,
+        env=profile.shell_environment,
+    ),
+    routes={},
+    artifacts_root="/.workspace",
 )
 system_prompt = (
     "你是使用者的個人助理，預設使用繁體中文回答。"
-    f"系統是 {profile.os} 環境，請使用這個系統的指令語法。"
+    f"偵測到的系統是 {profile.os}，請使用這個系統的指令語法。"
+    "如果不確定使用者的系統是 Linux 還是 Windows，先問使用者，再執行指令。"
 
     # 檔案工具：只看得到工作資料夾，路徑用 / 開頭。
     "read_file、write_file、edit_file、ls 等檔案工具只能存取工作資料夾，"
@@ -37,6 +90,8 @@ system_prompt = (
     # execute：可以碰到整台電腦，目前位置就是工作資料夾。
     "execute 工具執行 shell 指令時，目前所在位置就是工作資料夾，"
     "可以用完整路徑存取電腦上的其他檔案。"
+    "指令裡的路徑跟檔案工具不同，開頭不要加 /，"
+    "例如檔案工具的 /sample.py，在指令裡要寫成 sample.py。"
 
     # 使用者給的檔案：先複製進來，不動原檔。
     "當使用者提供工作資料夾以外的檔案時，"
@@ -50,38 +105,94 @@ system_prompt = (
     "你產生的暫存檔和分析結果，都存在工作資料夾裡。"
 
     # 回報位置：給使用者看實際路徑，不要給 / 開頭的虛擬路徑。
-    f"工作資料夾在電腦上的實際位置是 {profile.workspace}。"
+    f"工作資料夾在電腦上的實際位置是 {profile.project}。"
     "告訴使用者檔案存在哪裡時，要給實際位置，"
-    f"例如 /content.txt 要說成 {profile.workspace / 'content.txt'} 等。"
+    f"例如 /content.txt 要說成 {profile.project / 'content.txt'} 等。"
 )
-default_agent = create_deep_agent(
-    model=chat_model,
-    system_prompt=system_prompt,
-    backend=shell_backend,
-    middleware=[
-        SummarizationMiddleware(
-            model=chat_model,
-            backend=shell_backend,
-            # 對話觸碰條件就開始壓縮。
-            trigger=[("tokens", 20000), ("messages", 50)],
-            # 壓縮後保留最後 20 則訊息原文，其餘變成摘要。
-            keep=("messages", 20),
-        )  
-    ],
-    interrupt_on={
-        "execute": {"allowed_decisions": ["approve", "reject"]},
-    },
-    checkpointer=InMemorySaver(),
-)
+
+# 需要審批的工具，可以在 .env 分別關閉。
+approval_tools = []
+if profile.approve_write:
+    approval_tools += ["write_file", "edit_file", "delete"]
+if profile.approve_execute:
+    approval_tools += ["execute"]
+
+
+def create_agent(checkpointer: AsyncSqliteSaver):
+    """建立 agent，對話存在 checkpointer 裡"""
+
+    return create_deep_agent(
+        model=chat_model,
+        system_prompt=system_prompt,
+        backend=shell_backend,
+        middleware=[
+            SummarizationMiddleware(
+                model=chat_model,
+                backend=shell_backend,
+                # 用到模型上限的 85% 就開始壓縮。
+                trigger=("tokens", int(model_context * 0.85)),
+                # 壓縮後保留最近約 10% 的原文，其餘變成摘要。
+                keep=("tokens", int(model_context * 0.10)),
+            )
+        ],
+        interrupt_on={
+            name: {"allowed_decisions": ["approve", "reject"]}
+            for name in approval_tools
+        },
+        checkpointer=checkpointer,
+    )
 
 
 class Assistant:
 
-    def __init__(self, thread_id: str) -> None:
-        """使用預設的 deep agent，並開一段新的對話"""
+    def __init__(self) -> None:
+        """準備一段新的對話，要先呼叫 open 才能使用"""
 
-        self.thread_id = thread_id
+        self.thread_id = str(uuid.uuid4())
         return
+
+    async def open(self, continue_last: bool) -> bool:
+        """打開對話紀錄並建立 agent，回傳有沒有接續到上次的對話"""
+
+        self.connection = await aiosqlite.connect(profile.workspace / "chat.db")
+        checkpointer = AsyncSqliteSaver(self.connection)
+        self.agent = create_agent(checkpointer)
+        if not continue_last:
+            return False
+
+        # 紀錄從新到舊排列，第一筆就是最後一段對話。
+        async for checkpoint in checkpointer.alist(None, limit=1):
+            self.thread_id = checkpoint.config["configurable"]["thread_id"]
+            return True
+
+        return False
+
+    async def close(self) -> None:
+        """關閉對話紀錄"""
+
+        await self.connection.close()
+        return
+
+    async def get_history(self) -> list[dict]:
+        """拿出這段對話過去的內容，讓 TUI 重新顯示"""
+
+        stream_config = {"configurable": {"thread_id": self.thread_id}}
+        agent_state = await self.agent.aget_state(stream_config)
+        history = []
+        for message in agent_state.values.get("messages", []):
+
+            if isinstance(message, HumanMessage):
+                history.append({"type": "user", "content": message.text})
+                continue
+
+            if isinstance(message, AIMessage) and message.text:
+                history.append({"type": "assistant", "content": message.text})
+
+            # 工具呼叫和結果，用跟即時對話一樣的方式整理。
+            history += self.get_tool_events({"model": {"messages": [message]}})
+            continue
+
+        return history
     
     async def get_feedback(
         self, 
@@ -123,7 +234,7 @@ class Assistant:
         stream_config = {"configurable": {"thread_id": self.thread_id}}
 
         # 一邊收 agent 的輸出，一邊把文字交給 TUI。
-        async for stream_part in default_agent.astream(
+        async for stream_part in self.agent.astream(
             stream_payload,
             config=stream_config,
             stream_mode=["messages", "updates"],
@@ -156,7 +267,7 @@ class Assistant:
             continue
 
         # stream 停下來後，如果 agent 在等審批，把請求清單交給 TUI。
-        agent_state = await default_agent.aget_state(stream_config)
+        agent_state = await self.agent.aget_state(stream_config)
         approval_requests = []
         for agent_interrupt in agent_state.interrupts:
             action_requests = agent_interrupt.value["action_requests"]

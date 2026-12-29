@@ -32,5 +32,4 @@ venv/
 .langgraph_api/
 
 # Agent workspace
-workspace/*
-!workspace/.gitkeep
+.workspace/
