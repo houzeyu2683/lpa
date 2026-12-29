@@ -1,6 +1,5 @@
 import asyncio
 import uuid
-import aiosqlite
 from typing import Optional
 from pathlib import Path
 from collections.abc import AsyncIterator
@@ -10,10 +9,10 @@ from deepagents.backends.local_shell import LocalShellBackend
 from deepagents.backends.protocol import GrepResult
 from dotenv import dotenv_values
 from langchain_core.messages import (
-    AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+    AIMessage, AIMessageChunk, ToolMessage
 )
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from deepagents.middleware.summarization import SummarizationMiddleware
 
@@ -118,8 +117,8 @@ if profile.approve_execute:
     approval_tools += ["execute"]
 
 
-def create_agent(checkpointer: AsyncSqliteSaver):
-    """建立 agent，對話存在 checkpointer 裡"""
+def create_agent():
+    """建立 agent，對話只存在記憶體，關掉程式就消失"""
 
     return create_deep_agent(
         model=chat_model,
@@ -139,61 +138,19 @@ def create_agent(checkpointer: AsyncSqliteSaver):
             name: {"allowed_decisions": ["approve", "reject"]}
             for name in approval_tools
         },
-        checkpointer=checkpointer,
+        checkpointer=InMemorySaver(),
     )
 
 
 class Assistant:
 
     def __init__(self) -> None:
-        """準備一段新的對話，要先呼叫 open 才能使用"""
+        """建立 agent，並開一段新的對話"""
 
+        self.agent = create_agent()
         self.thread_id = str(uuid.uuid4())
         return
 
-    async def open(self, continue_last: bool) -> bool:
-        """打開對話紀錄並建立 agent，回傳有沒有接續到上次的對話"""
-
-        self.connection = await aiosqlite.connect(profile.workspace / "chat.db")
-        checkpointer = AsyncSqliteSaver(self.connection)
-        self.agent = create_agent(checkpointer)
-        if not continue_last:
-            return False
-
-        # 紀錄從新到舊排列，第一筆就是最後一段對話。
-        async for checkpoint in checkpointer.alist(None, limit=1):
-            self.thread_id = checkpoint.config["configurable"]["thread_id"]
-            return True
-
-        return False
-
-    async def close(self) -> None:
-        """關閉對話紀錄"""
-
-        await self.connection.close()
-        return
-
-    async def get_history(self) -> list[dict]:
-        """拿出這段對話過去的內容，讓 TUI 重新顯示"""
-
-        stream_config = {"configurable": {"thread_id": self.thread_id}}
-        agent_state = await self.agent.aget_state(stream_config)
-        history = []
-        for message in agent_state.values.get("messages", []):
-
-            if isinstance(message, HumanMessage):
-                history.append({"type": "user", "content": message.text})
-                continue
-
-            if isinstance(message, AIMessage) and message.text:
-                history.append({"type": "assistant", "content": message.text})
-
-            # 工具呼叫和結果，用跟即時對話一樣的方式整理。
-            history += self.get_tool_events({"model": {"messages": [message]}})
-            continue
-
-        return history
-    
     async def get_feedback(
         self, 
         question_content: Optional[str], 

@@ -21,17 +21,6 @@ class Profile:
         return Path.cwd()
 
     @property
-    def workspace(self) -> Path:
-        """
-        在啟用應用程式的路徑底下新增一個 .workspace 資料夾，
-        存放應用程式自己的資料，例如對話紀錄。
-        """
-
-        workspace = self.project / ".workspace"
-        workspace.mkdir(parents=True, exist_ok=True)
-        return workspace
-
-    @property
     def os(self) -> str:
         """
         獲得作業系統名稱，可以是 "Linux", "Windows", "Darwin"等。 

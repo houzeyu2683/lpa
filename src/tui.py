@@ -1,4 +1,3 @@
-import argparse
 import json
 from typing import Optional
 from textual import on, work
@@ -98,12 +97,11 @@ class Prompt(TextArea):
 
 class Screen(App):
 
-    def __init__(self, continue_last: bool = False) -> None:
-        """初始化主畫面，continue_last 決定要不要接續上次的對話"""
+    def __init__(self) -> None:
+        """初始化主畫面，並開一段新的對話"""
 
         super().__init__()
         self.assistant = Assistant()
-        self.continue_last = continue_last
         self.conversation: Optional[Worker] = None
         return
 
@@ -117,37 +115,10 @@ class Screen(App):
         )
         yield Footer()
 
-    async def on_mount(self) -> None:
-        """畫面建立完成後，打開對話紀錄，讓游標停在輸入框"""
-
-        continued = await self.assistant.open(self.continue_last)
-        if continued:
-            await self._show_history()
-        elif self.continue_last:
-            self.notify("沒有找到上次的對話，已開始新對話")
+    def on_mount(self) -> None:
+        """畫面建立完成後，讓游標停在輸入框"""
 
         self.query_one("#prompt", Prompt).focus()
-        return
-
-    async def on_unmount(self) -> None:
-        """離開時關閉對話紀錄"""
-
-        await self.assistant.close()
-        return
-
-    async def _show_history(self) -> None:
-        """把上次對話的內容重新顯示在聊天區"""
-
-        for item in await self.assistant.get_history():
-            if item["type"] in ["user", "assistant"]:
-                await self._add(
-                    Static(item["content"], classes=item["type"], markup=False)
-                )
-                continue
-
-            await self._add(self.get_tool_widget(item))
-            continue
-
         return
 
     async def _add(self, widget: Widget) -> None:
@@ -375,13 +346,7 @@ class Screen(App):
 def activate() -> None:
     """啟動 TUI"""
 
-    parser = argparse.ArgumentParser(prog="lpa")
-    parser.add_argument(
-        "--continue", dest="continue_last", action="store_true",
-        help="接續上次的對話",
-    )
-    arguments = parser.parse_args()
-    Screen(continue_last=arguments.continue_last).run()
+    Screen().run()
     return
 
 if __name__ == "__main__":
